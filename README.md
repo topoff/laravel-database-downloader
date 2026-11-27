@@ -52,6 +52,40 @@ and a left-behind backup archive is unpacked again rather than trusting partly e
 A `.zip` or `.sql.gz` passed via `--import-from-local-file-path` is unpacked into the local
 download directory; the file itself stays untouched.
 
+### Backup from a storage disk
+
+Instead of SSH, `--source=backup` can read the archive from any filesystem disk of your app
+(SFTP, S3, …):
+
+```env
+DB_DOWNLOADER_BACKUP_DISK=my-backup-disk
+# folder on the disk, {backup_name} = config('backup.backup.name'); default "{backup_name}/"
+DB_DOWNLOADER_BACKUP_DISK_PATH_TEMPLATE="{backup_name}/"
+```
+
+The newest `*.zip` of the folder is streamed to the local download directory. Archives younger
+than 15 minutes (`backup_disk_min_age_minutes`) are skipped, because a backup may still be
+uploading under its final name. An incomplete or damaged archive is skipped for the next older
+one (at most three are tried). Sub-folders such as the segment folders `<name>.zip.part/` of
+large files are ignored. An unknown or unreachable disk fails — there is no fallback to SSH.
+
+### Encrypted archives
+
+Archives encrypted by spatie/laravel-backup (`BACKUP_ARCHIVE_PASSWORD`, AES-256) are read
+in-process with PHP's zip extension, so the password never appears on a command line. Only the
+`db-dumps/*.sql.gz` entries are copied out. Give the password either directly or through a
+command that prints it, e.g. from the macOS Keychain:
+
+```env
+DB_DOWNLOADER_ARCHIVE_PASSWORD=...
+# or, so it is not stored in .env:
+DB_DOWNLOADER_ARCHIVE_PASSWORD_COMMAND="security find-generic-password -s my-backup-archive -a archive -w"
+```
+
+`DB_DOWNLOADER_ARCHIVE_PASSWORD` wins when both are set; the command only runs for an encrypted
+archive. A missing or wrong password stops the run with a clear message. Unencrypted archives
+need neither.
+
 ### Creating the database
 
 To create the database itself (a plain `CREATE DATABASE`) with the charset and

@@ -26,6 +26,9 @@ class FakeDownloadDatabaseCommand extends DownloadDatabaseCommand
 
     public static bool $downloaded = false;
 
+    /** Run the real download (backup disk) instead of the faked one. */
+    public static bool $realDownload = false;
+
     /** @var array<int, string> Content of every file the import received, in order. */
     public static array $importedContents = [];
 
@@ -44,6 +47,7 @@ class FakeDownloadDatabaseCommand extends DownloadDatabaseCommand
         self::$dumpContent = "INSERT INTO `users` VALUES (1);\n";
         self::$realFileLookup = false;
         self::$downloaded = false;
+        self::$realDownload = false;
         self::$importedContents = [];
     }
 
@@ -79,8 +83,12 @@ class FakeDownloadDatabaseCommand extends DownloadDatabaseCommand
     }
 
     #[\Override]
-    protected function downloadSqlData(string $source): string
+    protected function downloadSqlData(string $source): ?string
     {
+        if (self::$realDownload) {
+            return parent::downloadSqlData($source);
+        }
+
         self::$downloaded = true;
         File::put($this->localPath.'testdb.sql', self::$dumpContent);
 

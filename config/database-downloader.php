@@ -55,6 +55,35 @@ return [
     'backup_path_template' => env('DB_DOWNLOADER_BACKUP_PATH_TEMPLATE', '/path/to/your/live-backups/{backup_name}/'),
 
     /*
+     * Read the backup from a filesystem disk of the app instead of via SSH, e.g. an
+     * SFTP or S3 disk defined in config/filesystems.php. Empty = the SSH way above.
+     */
+    'backup_disk' => env('DB_DOWNLOADER_BACKUP_DISK'),
+
+    /*
+     * Folder on backup_disk holding the archives. {backup_name} is replaced by
+     * config('backup.backup.name').
+     */
+    'backup_disk_path_template' => env('DB_DOWNLOADER_BACKUP_DISK_PATH_TEMPLATE', '{backup_name}/'),
+
+    /*
+     * Archives younger than this are skipped: a backup may still be uploading under
+     * its final name. An incomplete or damaged archive is skipped for the next older
+     * one (at most 3 are tried).
+     */
+    'backup_disk_min_age_minutes' => 15,
+
+    /*
+     * Password of encrypted (AES) backup archives (spatie BACKUP_ARCHIVE_PASSWORD).
+     * archive_password_command prints it instead, so it never has to be in a .env,
+     * e.g. "security find-generic-password -s my-backup-archive -a archive -w".
+     * archive_password wins when both are set. Unencrypted archives need neither.
+     */
+    'archive_password' => env('DB_DOWNLOADER_ARCHIVE_PASSWORD'),
+
+    'archive_password_command' => env('DB_DOWNLOADER_ARCHIVE_PASSWORD_COMMAND'),
+
+    /*
      * The local path where the dumps will be stored temporarily.
      */
     'local_path' => database_path('import/dumps/'),

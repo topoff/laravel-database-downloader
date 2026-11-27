@@ -2,6 +2,26 @@
 
 All notable changes to `laravel-database-downloader` will be documented in this file.
 
+## v3.5.0 - unreleased
+
+### Added
+
+- `--source=backup` can read the newest archive from a filesystem disk of the app
+  (`backup_disk`, `backup_disk_path_template`): streamed, archives younger than
+  `backup_disk_min_age_minutes` (15) skipped, an incomplete or damaged archive is skipped for the
+  next older one (at most 3). Without `backup_disk` the SSH way is unchanged.
+  Files with unexpected names are skipped, a transfer error or a dump that is not valid gzip counts
+  as an unusable archive; the backup's modification time is kept on the downloaded files.
+- Encrypted (AES) spatie archives: password from `archive_password` or the output of
+  `archive_password_command` (e.g. a Keychain lookup). Never shown, logged or put on a command line.
+
+### Changed behavior
+
+- Archives are unpacked with PHP's zip extension instead of `unzip`, also for the SSH way and
+  `--import-from-local-file-path`: only `db-dumps/*.sql.gz` is copied out (no longer every file
+  of a full backup), entry names cannot write outside the download directory, and the checksum
+  of each dump is verified. `ext-zip` is now required.
+
 ## v3.4.1 - 2026-11-18
 
 ### Fixed

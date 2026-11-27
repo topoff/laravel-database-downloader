@@ -8,6 +8,7 @@
     "license": "MIT",
     "require": {
         "php": "^8.4",
+        "ext-zip": "*",
         "spatie/laravel-package-tools": "^1.16"
     },
     "require-dev": {

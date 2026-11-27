@@ -14,6 +14,14 @@ It is versioned in this repository and is intended for Claude Code and Codex.
   unusual name is NOT covered until the host lists it.
 - New config keys must stay top-level: hosts have published configs, and `mergeConfigFrom` only
   fills missing top-level keys.
+- Backup archives are unpacked in-process (`src/Support/BackupArchiveExtractor.php`, ZipArchive),
+  never with `unzip`: Info-ZIP cannot read AES archives and a password must not reach a command
+  line. Only `db-dumps/*.sql.gz` is copied; PHP zip streams do not report CRC errors, so the
+  extractor checks the CRC itself. A wrong/missing password is a `RuntimeException` (stop), a
+  damaged archive an `InvalidBackupArchive` (the disk source then tries the next older one).
+- Disk source (since v3.5.0): `backup_disk` set → `downloadFromBackupDisk()`, no SSH fallback.
+  `archive_password` wins over `archive_password_command`; the command's stderr is never shown.
+  Plan: workspace `docs/plans/2026-11-23-backup-verschluesselt.md`.
 
 ## Architecture pointers
 

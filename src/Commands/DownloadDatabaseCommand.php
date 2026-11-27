@@ -3,16 +3,21 @@
 namespace Topoff\DatabaseDownloader\Commands;
 
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 use Topoff\DatabaseDownloader\Concerns\InteractsWithMysql;
 use Topoff\DatabaseDownloader\Events\DatabaseImported;
+use Topoff\DatabaseDownloader\Exceptions\InvalidBackupArchive;
 use Topoff\DatabaseDownloader\Support\AnonymizationSqlBuilder;
+use Topoff\DatabaseDownloader\Support\BackupArchiveExtractor;
 
 class DownloadDatabaseCommand extends Command
 {
@@ -62,6 +67,11 @@ class DownloadDatabaseCommand extends Command
 
     protected bool $anonymizationCompleted = false;
 
+    /** At most this many archives are tried when the newest ones on a backup disk are unusable. */
+    protected const int MAX_DISK_ARCHIVE_CANDIDATES = 3;
+
+    protected ?BackupArchiveExtractor $archiveExtractor = null;
+
     public function handle(): int
     {
         if (! $this->canRunInCurrentEnvironment()) {
@@ -73,6 +83,7 @@ class DownloadDatabaseCommand extends Command
         $this->dumpFilesInUse = false;
         $this->importStarted = false;
         $this->anonymizationCompleted = false;
+        $this->archiveExtractor = null;
 
         $this->source = $this->determineSource();
 
@@ -634,6 +645,12 @@ class DownloadDatabaseCommand extends Command
 
     protected function downloadFromBackup(): ?string
     {
+        $backupDisk = config('database-downloader.backup_disk');
+
+        if (is_string($backupDisk) && $backupDisk !== '') {
+            return $this->downloadFromBackupDisk($backupDisk);
+        }
+
         $sshUser = config('database-downloader.backup_ssh_user');
         $host = config('database-downloader.backup_ssh_server');
 
@@ -678,6 +695,216 @@ class DownloadDatabaseCommand extends Command
     }
 
     /**
+     * Fetch the newest backup archive from a filesystem disk of the host app
+     * (e.g. an SFTP or S3 disk). Archives younger than backup_disk_min_age_minutes
+     * are skipped: spatie writes them under their final name, so one may still be
+     * uploading. An unusable archive (incomplete, damaged) is skipped for the next
+     * older one; a missing or wrong password stops right away.
+     */
+    protected function downloadFromBackupDisk(string $diskName): ?string
+    {
+        $disk = Storage::disk($diskName);
+        $folder = rtrim(str_replace(
+            '{backup_name}',
+            (string) config('backup.backup.name', 'default'),
+            (string) config('database-downloader.backup_disk_path_template', '{backup_name}/')
+        ), '/');
+
+        $minAgeSeconds = max(0, (int) config('database-downloader.backup_disk_min_age_minutes', 15)) * 60;
+
+        // Newest first by the timestamp spatie puts into the name ([prefix]Y-m-d-H-i-s.zip), so only
+        // the archives actually tried need a lastModified() call. Zips without such a timestamp
+        // (e.g. a manual copy) come after them, by name.
+        $zipFiles = $this->orderBackupArchives(collect($disk->files($folder))
+            ->filter(fn (string $path): bool => Str::endsWith($path, '.zip'))
+            ->values()
+            ->all());
+
+        if ($zipFiles === []) {
+            $this->components->warn("No backup file found on disk {$diskName} in {$folder}/");
+
+            return null;
+        }
+
+        $tried = 0;
+        $lastProblem = null;
+
+        foreach ($zipFiles as $path) {
+            if ($tried >= self::MAX_DISK_ARCHIVE_CANDIDATES) {
+                break;
+            }
+
+            $fileName = basename($path);
+
+            if (! preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*\.zip\z/', $fileName)) {
+                $this->components->warn('Skipping a backup file with an unexpected name: '.json_encode($fileName));
+
+                continue;
+            }
+
+            try {
+                $modified = $disk->lastModified($path);
+            } catch (Throwable $exception) {
+                // Counts as a try: a disk that lists but cannot stat must not be walked file by file.
+                $tried++;
+                $lastProblem = "its age cannot be read ({$exception->getMessage()})";
+                $this->components->warn("Skipping {$fileName}: {$lastProblem}");
+
+                continue;
+            }
+
+            if ($modified > time() - $minAgeSeconds) {
+                continue;
+            }
+
+            $tried++;
+            $localFile = $this->localPath.$fileName;
+
+            try {
+                $this->components->task("Downloading {$fileName} from disk {$diskName}",
+                    fn () => $this->copyFromBackupDisk($disk, $path, $localFile, $modified)
+                );
+
+                return $this->extractBackupArchive($localFile);
+            } catch (InvalidBackupArchive $exception) {
+                $lastProblem = $exception->getMessage();
+                $this->components->warn("Skipping {$fileName}: {$lastProblem}");
+                File::delete($localFile);
+            }
+        }
+
+        if ($tried === 0 && $lastProblem === null) {
+            $this->components->warn("No backup file older than {$minAgeSeconds} seconds found on disk {$diskName} in {$folder}/");
+
+            return null;
+        }
+
+        throw new RuntimeException("None of the {$tried} newest backup archives on disk {$diskName} is usable (last problem: {$lastProblem})");
+    }
+
+    /**
+     * @param  array<int, string>  $paths
+     * @return array<int, string>
+     */
+    protected function orderBackupArchives(array $paths): array
+    {
+        $timestamped = [];
+        $others = [];
+
+        foreach ($paths as $path) {
+            if (preg_match('/(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})\.zip\z/', basename($path), $matches)) {
+                $timestamped[$path] = $matches[1];
+            } else {
+                $others[] = $path;
+            }
+        }
+
+        arsort($timestamped, SORT_STRING);
+        rsort($others, SORT_STRING);
+
+        // No remote call here: lastModified() runs only for the archives actually tried.
+        return [...array_map(strval(...), array_keys($timestamped)), ...$others];
+    }
+
+    /**
+     * Stream the archive to the local path (no full copy in memory) and check that
+     * it arrived complete.
+     */
+    protected function copyFromBackupDisk(Filesystem $disk, string $path, string $localFile, int $modified): void
+    {
+        // Not being able to create the local file is fatal for the run. Any error while reading
+        // and copying (remote or local, e.g. a full disk) makes this archive unusable; if the cause
+        // is local, the next tries fail the same way and the run ends with that message.
+        $destination = fopen($localFile, 'wb');
+
+        if ($destination === false) {
+            throw new RuntimeException("Cannot write {$localFile}");
+        }
+
+        try {
+            $source = $disk->readStream($path);
+
+            if (! is_resource($source)) {
+                throw new InvalidBackupArchive("Cannot read {$path} from the backup disk");
+            }
+
+            try {
+                $copied = stream_copy_to_stream($source, $destination);
+            } finally {
+                fclose($source);
+            }
+
+            $expected = $disk->size($path);
+
+            if ($copied === false || $copied !== $expected) {
+                throw new InvalidBackupArchive('Downloaded '.($copied === false ? 'nothing' : "{$copied} bytes").' of '.$expected.' bytes');
+            }
+        } catch (InvalidBackupArchive $exception) {
+            fclose($destination);
+            File::delete($localFile);
+
+            throw $exception;
+        } catch (Throwable $exception) {
+            fclose($destination);
+            File::delete($localFile);
+
+            // Code 0 on purpose: a previous exception may carry a string code (e.g. PDO), which would be a TypeError here.
+            throw new InvalidBackupArchive("Download failed: {$exception->getMessage()}", 0, $exception);
+        }
+
+        fclose($destination);
+
+        // Keep the backup's own time: existingFilesAreStale() judges left-overs by it.
+        touch($localFile, $modified);
+    }
+
+    protected function archiveExtractor(): BackupArchiveExtractor
+    {
+        return $this->archiveExtractor ??= new BackupArchiveExtractor($this->resolveArchivePassword(...));
+    }
+
+    /**
+     * The password of encrypted backup archives: archive_password, otherwise the
+     * stdout of archive_password_command (e.g. a macOS Keychain lookup), so it
+     * never has to be stored in a .env file. Never echoed or logged.
+     */
+    protected function resolveArchivePassword(): ?string
+    {
+        $password = config('database-downloader.archive_password');
+
+        if (is_string($password) && $password !== '') {
+            return $password;
+        }
+
+        $command = config('database-downloader.archive_password_command');
+
+        if (! is_string($command) || trim($command) === '') {
+            return null;
+        }
+
+        // Exceptions of the process (e.g. a timeout while a Keychain prompt waits) carry its
+        // output and command line: they are replaced, never passed on or logged.
+        try {
+            $result = Process::timeout(60)->run($command);
+        } catch (Throwable) {
+            throw new RuntimeException('The archive password command could not be run or did not finish within 60 seconds');
+        }
+
+        // stderr is left out on purpose: a password helper may print anything there.
+        if ($result->failed()) {
+            throw new RuntimeException("The archive password command failed with exit code {$result->exitCode()}");
+        }
+
+        $password = rtrim($result->output(), "\r\n");
+
+        if ($password === '') {
+            throw new RuntimeException('The archive password command returned nothing');
+        }
+
+        return $password;
+    }
+
+    /**
      * Unpack a downloaded backup archive: its dumps land in db-dumps/ inside the
      * local path (not next to the archive), all of them are imported.
      */
@@ -696,11 +923,18 @@ class DownloadDatabaseCommand extends Command
             File::delete([...File::glob("{$dbDumpsPath}/*.sql"), ...File::glob("{$dbDumpsPath}/*.sql.gz")]);
         }
 
-        $escapedZipFile = escapeshellarg($zipFile);
-        $escapedLocalPath = escapeshellarg($this->localPath);
-        $this->components->task('Extracting backup archive',
-            fn (): ?string => $this->executeShellCommand("unzip -o {$escapedZipFile} -d {$escapedLocalPath}")
-        );
+        // In-process (ZipArchive): unzip cannot read AES archives, and a password on its
+        // command line would be visible in the process list. Only the dumps are copied.
+        File::ensureDirectoryExists($dbDumpsPath);
+
+        try {
+            $this->components->task('Extracting backup archive',
+                fn (): array => $this->archiveExtractor()->extractDumps($zipFile, $dbDumpsPath)
+            );
+        } finally {
+            // The extractor holds the password: keep it no longer than needed.
+            $this->archiveExtractor = null;
+        }
 
         $gzFiles = $this->selectBackupDumps(File::glob("{$this->localPath}db-dumps/*.sql.gz"));
 
@@ -709,12 +943,20 @@ class DownloadDatabaseCommand extends Command
         }
 
         $sqlFiles = [];
-        foreach ($gzFiles as $gzFile) {
-            $escapedGzFile = escapeshellarg($gzFile);
-            $this->components->task('Decompressing '.basename($gzFile),
-                fn (): ?string => $this->executeShellCommand("gunzip -f {$escapedGzFile}")
-            );
-            $sqlFiles[] = Str::replaceLast('.gz', '', $gzFile);
+
+        try {
+            foreach ($gzFiles as $gzFile) {
+                $escapedGzFile = escapeshellarg($gzFile);
+                $this->components->task('Decompressing '.basename($gzFile),
+                    fn (): ?string => $this->executeShellCommand("gunzip -f {$escapedGzFile}")
+                );
+                $sqlFiles[] = Str::replaceLast('.gz', '', $gzFile);
+            }
+        } catch (RuntimeException $exception) {
+            // A damaged dump inside an intact zip: this archive is unusable, older ones may not be.
+            File::delete([...File::glob("{$dbDumpsPath}/*.sql"), ...File::glob("{$dbDumpsPath}/*.sql.gz")]);
+
+            throw new InvalidBackupArchive('A dump in the backup archive cannot be decompressed: '.$exception->getMessage(), 0, $exception);
         }
 
         $this->additionalImportFiles = array_slice($sqlFiles, 1);
@@ -741,7 +983,7 @@ class DownloadDatabaseCommand extends Command
     protected function selectBackupDumps(array $gzFiles): array
     {
         if ($gzFiles === []) {
-            throw new RuntimeException("No .sql.gz file found in {$this->localPath}db-dumps/");
+            throw new InvalidBackupArchive("No .sql.gz file found in {$this->localPath}db-dumps/");
         }
 
         foreach ($gzFiles as $file) {
