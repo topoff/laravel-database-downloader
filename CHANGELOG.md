@@ -2,7 +2,7 @@
 
 All notable changes to `laravel-database-downloader` will be documented in this file.
 
-## v3.5.0 - unreleased
+## v3.5.0 - 2026-12-02
 
 ### Added
 
