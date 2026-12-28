@@ -773,7 +773,7 @@ class DownloadDatabaseCommand extends Command
             }
         }
 
-        if ($tried === 0 && $lastProblem === null) {
+        if ($tried === 0) {
             $this->components->warn("No backup file older than {$minAgeSeconds} seconds found on disk {$diskName} in {$folder}/");
 
             return null;

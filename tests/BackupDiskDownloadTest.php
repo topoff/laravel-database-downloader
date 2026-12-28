@@ -126,6 +126,16 @@ it('fails without a file when the backup folder is empty', function (): void {
         ->assertExitCode(1);
 });
 
+it('reports no eligible backup when the only archive is still uploading', function (): void {
+    putBackupArchive($this->backupDir, '2026-11-26-03-35-00.zip', 'SELECT 1;', ageMinutes: 5);
+
+    $this->artisan('db:download-fake --source=backup --no-interaction')
+        ->expectsOutputToContain('No backup file older than')
+        ->assertExitCode(1);
+
+    expect(FakeDownloadDatabaseCommand::$importCalled)->toBeFalse();
+});
+
 it('fails on an unknown disk without falling back to ssh', function (): void {
     config()->set('database-downloader.backup_disk', 'does-not-exist');
     // A working-looking SSH config: a fallback would report SSH errors, not the disk.

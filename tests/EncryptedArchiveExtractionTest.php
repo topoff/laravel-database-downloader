@@ -68,7 +68,7 @@ describe('BackupArchiveExtractor', function (): void {
     it('reads an unencrypted archive without asking for a password', function (): void {
         $archive = buildArchive($this->workDir.'/a.zip', ['db-dumps/mysql-x.sql.gz' => gzencode('x')]);
 
-        $files = new BackupArchiveExtractor(fn () => throw new RuntimeException('asked for a password'))
+        $files = new BackupArchiveExtractor(fn (): never => throw new RuntimeException('asked for a password'))
             ->extractDumps($archive, $this->workDir.'/target');
 
         expect($files)->toHaveCount(1);
