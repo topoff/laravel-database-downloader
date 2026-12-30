@@ -297,6 +297,20 @@ describe('db:download with an encrypted archive', function (): void {
             ->assertExitCode(1);
     });
 
+    it('does not chain the original exception of the password command', function (): void {
+        config()->set('database-downloader.archive_password_command', 'password-helper --print');
+        Process::fake(fn (): never => throw new RuntimeException('timed out, partial output: geheim-1234'));
+
+        $resolvePassword = new ReflectionMethod(FakeDownloadDatabaseCommand::class, 'resolveArchivePassword');
+
+        // A logger or an error tracker also reports the previous exception, with the password in it.
+        expect(fn (): mixed => $resolvePassword->invoke(resolve(FakeDownloadDatabaseCommand::class)))
+            ->toThrow(function (RuntimeException $exception): void {
+                expect($exception->getMessage())->toContain('did not finish within 60 seconds')
+                    ->and($exception->getPrevious())->toBeNull();
+            });
+    });
+
     it('replaces an exception of the password command without passing on its details', function (): void {
         config()->set('database-downloader.archive_password_command', 'password-helper --print');
         Process::fake(function (PendingProcess $process) {
